@@ -24,3 +24,5 @@ class GazeSupervisedPPOCfg(RslRlPpoAlgorithmCfg):
     """Weight of the gaze loss. Zero trains plain PPO."""
     oracle_group: str = "oracle"
     """Observation group of the teacher's labels."""
+    micro_batch_size: int | None = None
+    """Maximum training samples per backward pass; None uses the full optimizer minibatch."""

@@ -142,6 +142,103 @@ Select ``presets=depth`` for depth images.
 
    uv run --extra fovi --extra rsl-rl isaaclab train --rl_library rsl_rl --task IsaacContrib-Cartpole-Camera-Fovi
 
+Cluttered Kuka-Allegro lift
+---------------------------
+
+``IsaacContrib-Lift-KukaAllegro-Camera-Fovi`` draws from 16 household identities from the foveated
+camera demo, excluding the oversized cracker box. Every object in an environment is movable and eligible
+to be the instructed target.
+An episode contains one target and five distractors by default; set ``env.num_clutter`` from 0 to 8
+to change the distractor count. The target is selected uniformly at each reset, independently of placement.
+The language instruction, contact rewards, goal tracking, critic target indicator and gaze teacher all
+follow that selection. No target pose or orientation is provided to the actor.
+
+Resets sample fresh continuous positions and yaw angles, with no finite reset bank or fixed target slots.
+Rotated object footprints must remain on the table with a 2 cm edge margin and 1.5 cm separation.
+Object centers lie within a configurable 85 cm horizontal reach disk around the robot base
+(``env.commands.clutter.reach_radius``), and placements exclude the robot's collision bounding boxes.
+This workspace was checked against the simulated articulation using joint-limited IK at sampled reset
+positions and a dense grid at several object heights. Every checked point admitted a table-clear approach
+pose 8 cm above the object. The runtime filter remains geometric; it does not plan a collision-free grasp
+trajectory through the other objects.
+Each environment keeps its object identities for its lifetime: bounded scene prototypes use cyclic
+subsets of the catalog, covering all identities across environments. All objects within each subset
+can become the target; their positions and yaw are resampled every episode.
+
+The goal-reaching rule is unchanged: success is recorded when the selected object comes within 5 cm
+of the commanded position while the thumb and at least one other finger contact that object.
+Success remains sticky until reset, with no hold-duration or orientation requirement. Goal positions
+are resampled every 4–6 seconds and episodes last 12 seconds. ``Metrics/clutter/success`` reports
+completed-episode outcomes from fresh placements, rather than outcomes associated with a fixed reset bank.
+The lower out-of-bounds threshold follows table height so short household objects are valid at reset.
+
+Prepare portable textured meshes, mass properties and convex colliders once before launching:
+
+.. code-block:: bash
+
+   uv run --extra fovi python -m isaaclab_tasks.contrib.active_gaze.clutter.prepare_assets --object_preset household
+
+The default cache is ``~/.cache/isaaclab/fovi-clutter-assets``. For remote training, copy this directory
+with the job inputs and set ``env.asset_cache`` to its mounted path.
+The supported training backend is Newton MuJoCo Warp with the Newton Warp renderer on CUDA.
+
+Matched foveated and uniform MAP presets
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+``presets=foveated`` (the default) and ``presets=uniform`` select complete environment and agent
+configurations. They differ only in camera sampling (``cmf_a_deg=10`` versus ``1000``) and experiment
+name. Both use the fixed fisheye facing the robot from the opposite edge of the table, a 128-by-128
+retina, sensor-bound masking, gravity compensation, and no motor-action penalty. An abnormal robot
+termination incurs a reward of -50 after control-step scaling. Out-of-bounds termination has no
+additional terminal penalty. Commands and success criteria are identical.
+
+Both actors use 64 frozen FOVI DINOv3 patch tokens and cached contextual CLIP instruction tokens.
+The reset-selected instruction ID indexes the frozen vocabulary stored in the actor checkpoint;
+CLIP runs once at construction, not at each step. Eight learned queries pass through two cross-attention
+blocks of width 384 with four heads. Only queries update, attending to the original visual and language
+context with independent projections in each block. The 3072 pooled features concatenate with normalized
+state, proprioception and gaze before a 512/256/128 ELU MLP. There is no recurrent model.
+DINO observations and rollout storage remain BF16; CUDA policy inference uses BF16 autocast during both
+training and playback. The actor never receives simulator object poses or the target indicator used by
+the asymmetric critic. The commanded goal is observable. Gaze is supervised toward the target during
+training and predicted by the policy during playback.
+
+The critic is a 512/256/128 ELU MLP with running value normalization. Values and returns update a shared
+normalizer; bootstrapping remains in reward units, and normalized value targets are clipped to 5.
+RND uses privileged state only during training, with state and intrinsic-reward normalization, a 256/256
+predictor, a 256-unit target network, 128 outputs and learning rate 0.0001. Its configured reward weight
+0.3 becomes 0.01 per 30 Hz control step. Both presets use entropy coefficient 0.0002 and motor exploration
+standard deviation bounded between approximately 0.0000167 and 1.64872; gaze noise stays fixed at 0.1.
+
+Training uses horizon 32, five PPO epochs, eight minibatches per epoch, learning rate 0.00007 and
+10,000 updates. Full minibatches are the default; at 4096 environments each contains 16,384 transitions
+per GPU. ``agent.algorithm.micro_batch_size`` can limit memory without changing the minibatch objective.
+The frozen DINO and CLIP checkpoints are pinned to immutable Hugging Face revisions in
+``kuka_language_observations.py`` and downloaded on first use.
+
+.. code-block:: bash
+
+   uv run --extra fovi --extra rsl-rl isaaclab train --task IsaacContrib-Lift-KukaAllegro-Camera-Fovi presets=foveated --num_envs 4096
+   uv run --extra fovi --extra rsl-rl isaaclab train --task IsaacContrib-Lift-KukaAllegro-Camera-Fovi presets=uniform --num_envs 4096
+
+Playback uses the same preset as training and supports the native camera feed and standard video recorder:
+
+.. code-block:: bash
+
+   uv run --extra fovi --extra rsl-rl isaaclab play --task IsaacContrib-Lift-KukaAllegro-Camera-Fovi presets=foveated --checkpoint /path/to/model.pt --num_envs 4 --viz newton
+   uv run --extra fovi --extra rsl-rl --extra video isaaclab play --task IsaacContrib-Lift-KukaAllegro-Camera-Fovi presets=uniform --checkpoint /path/to/model.pt --num_envs 4 --viz newton --video --video_length 360
+
+Standard playback exports TorchScript and ONNX action heads, including MAP, state normalization and the
+cached instruction vocabulary. Their inputs are concatenated ``actor_state``, ``actor_proprio``, ``gaze``
+(in that order), 64 ordered 384-dimensional DINO patch tokens, and an integer instruction index. The
+frozen image encoder remains external to the exported head. Portable exports run in FP32; native CUDA
+playback retains training's BF16 arithmetic. Checkpoints reject a reordered or changed vocabulary.
+
+This contrib task demonstrates language-conditioned active gaze over movable clutter. Its support owner
+is Nicholas Blauch; evaluation covers the matched perception presets above. The task-local MAP and curiosity
+extensions remain experimental pending a reusable upstream model/trainer interface, at which point they
+can be promoted or moved with the benchmark to a community package.
+
 For other manager-based tasks, use :class:`~mdp.GazeActionCfg` to move gaze, :func:`~mdp.gaze_state` to
 observe it, and :class:`~mdp.gaze_teacher_labels` for optional supervision.
 
